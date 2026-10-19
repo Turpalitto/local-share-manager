@@ -1,11 +1,41 @@
 import Foundation
 
 enum ProjectPortAllocator {
+    static func isValid(_ port: Int) -> Bool { (1...65535).contains(port) }
+    static func clamped(_ port: Int) -> Int { min(max(port, 1), 65535) }
+
     static func firstAvailable(preferred: Int, inUse: Set<Int>, searchCount: Int = 100) -> Int? {
         guard searchCount > 0 else { return nil }
-        let start = min(max(preferred, 1), 65535)
-        let end = min(start + searchCount - 1, 65535)
+        let start = clamped(preferred)
+        let offset = min(searchCount - 1, 65535 - start)
+        let end = start + offset
         return (start...end).first(where: { !inUse.contains($0) })
+    }
+
+    /// Returns the closest listener from the requested port window. A process
+    /// can expose several TCP ports, so never substitute its first listener
+    /// (which could be a debugger or another unrelated service).
+    static func closestListeningPort(_ ports: [Int], preferred: Int, in range: ClosedRange<Int>) -> Int? {
+        let target = min(max(preferred, range.lowerBound), range.upperBound)
+        return Set(ports).filter { range.contains($0) }.min { lhs, rhs in
+            let leftDistance = lhs >= target ? lhs - target : target - lhs
+            let rightDistance = rhs >= target ? rhs - target : target - rhs
+            return leftDistance == rightDistance ? lhs < rhs : leftDistance < rightDistance
+        }
+    }
+}
+
+enum PackageManagerCommand {
+    /// Returns fixed argv for dependency installation. Package-manager names
+    /// come from persisted project data, so callers must not interpolate them
+    /// into a shell command without validating them first.
+    static func installArguments(for packageManager: String) -> [String]? {
+        switch packageManager {
+        case "npm", "pnpm", "yarn", "bun":
+            return [packageManager, "install"]
+        default:
+            return nil
+        }
     }
 }
 

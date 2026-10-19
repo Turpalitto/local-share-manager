@@ -32,7 +32,7 @@ extension Project {
         framework = try container.decode(String.self, forKey: .framework)
         packageManager = try container.decode(String.self, forKey: .packageManager)
         command = try container.decode(String.self, forKey: .command)
-        port = try container.decode(Int.self, forKey: .port)
+        port = ProjectPortAllocator.clamped(try container.decode(Int.self, forKey: .port))
         favorite = try container.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         autoStart = try container.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
         recentAt = try container.decodeIfPresent(Date.self, forKey: .recentAt) ?? Date()
@@ -150,13 +150,36 @@ enum LocalSharePaths {
     static let bundledHelper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/LocalShareAgent").path
     static let helper = support.appendingPathComponent("bin/LocalShareAgent").path
     static let cloudflared = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/cloudflared").path
-    static func label(_ p: Project, _ role: String) -> String { "com.localshare.\(p.id).\(role)" }
+
+    /// Preserve ordinary path-safe IDs for compatibility. IDs requiring
+    /// encoding use a reserved `x-<hex>` form; raw IDs in that form are also
+    /// encoded so distinct IDs cannot collide and slashes cannot escape paths.
+    static func projectComponent(_ id: String) -> String {
+        let bytes = Array(id.utf8)
+        let pathSafe = !bytes.isEmpty && bytes.allSatisfy {
+            ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 45 || $0 == 95
+        }
+        let suffix = bytes.dropFirst(min(2, bytes.count))
+        let reservedEncoding = id.hasPrefix("x-") && suffix.count % 2 == 0 && suffix.allSatisfy {
+            ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102)
+        }
+        if pathSafe && !reservedEncoding { return id }
+        return "x-" + bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func label(_ p: Project, _ role: String) -> String { "com.localshare.\(projectComponent(p.id)).\(role)" }
     static func plist(_ p: Project, _ role: String) -> URL { agents.appendingPathComponent(label(p, role) + ".plist") }
-    static func log(_ p: Project, _ role: String) -> URL { logs.appendingPathComponent("\(p.id)-\(role).log") }
-    static func childPID(_ p: Project) -> URL { states.appendingPathComponent("\(p.id)-server.pid") }
-    static func serverConfig(_ p: Project) -> URL { states.appendingPathComponent("\(p.id)-server.json") }
-    static func urlFile(_ p: Project) -> URL { states.appendingPathComponent("\(p.id)-url.txt") }
-    static func urlHistory(_ p: Project) -> URL { states.appendingPathComponent("\(p.id)-url-history.txt") }
+    static func log(_ p: Project, _ role: String) -> URL { logs.appendingPathComponent("\(projectComponent(p.id))-\(role).log") }
+    static func childPID(_ p: Project) -> URL { states.appendingPathComponent("\(projectComponent(p.id))-server.pid") }
+    static func serverConfig(_ p: Project) -> URL { states.appendingPathComponent("\(projectComponent(p.id))-server.json") }
+    static func urlFile(_ p: Project) -> URL { states.appendingPathComponent("\(projectComponent(p.id))-url.txt") }
+    static func urlHistory(_ p: Project) -> URL { states.appendingPathComponent("\(projectComponent(p.id))-url-history.txt") }
+    static func projectFiles(_ p: Project) -> [URL] {
+        [
+            plist(p, "server"), plist(p, "tunnel"), childPID(p), serverConfig(p),
+            urlFile(p), urlHistory(p), log(p, "server"), log(p, "tunnel")
+        ]
+    }
 }
 
 struct LaunchService {
@@ -223,6 +246,8 @@ struct LaunchService {
     private var publicCheckDates: [String: Date] = [:]
     private var externalPortCache: [String: (port: Int?, scannedAt: Date)] = [:]
     private var stopRequested: Set<String> = []
+    private var refreshInProgress = false
+    private var processProbeGeneration = 0
     private var awakeApplied: Bool?
     var tunnelManaged: [String: Bool] = [:]
 
@@ -270,19 +295,39 @@ struct LaunchService {
         addProject(Project(name: d.name, path: url.path, framework: d.framework, packageManager: d.packageManager, command: d.command, port: d.port))
     }
     func addProject(_ project: Project) {
+        guard ProjectPortAllocator.isValid(project.port) else { error = "Порт должен быть в диапазоне 1–65535."; return }
         if projects.contains(where: { URL(fileURLWithPath: $0.path).standardizedFileURL == URL(fileURLWithPath: project.path).standardizedFileURL }) { notice = "Этот проект уже добавлен"; return }
+        processProbeGeneration += 1
         projects.append(project)
         save(); Task { await refresh() }
     }
     func edit(_ project: Project, syncAgents shouldSync: Bool = false) {
-        if let i = projects.firstIndex(where: {$0.id == project.id}) { projects[i] = project; save() }
+        guard ProjectPortAllocator.isValid(project.port) else { error = "Порт должен быть в диапазоне 1–65535."; return }
+        if let i = projects.firstIndex(where: {$0.id == project.id}) {
+            let previous = projects[i]
+            if previous.path != project.path || previous.port != project.port || previous.command != project.command || previous.framework != project.framework || previous.packageManager != project.packageManager {
+                processProbeGeneration += 1
+                externalPortCache.removeValue(forKey: project.id)
+                publicCheckDates.removeValue(forKey: project.id)
+            }
+            projects[i] = project
+            save()
+        }
         if shouldSync { syncAgents(project) }
     }
     func remove(_ project: Project) {
         stop(project)
-        for role in ["server", "tunnel"] { try? FileManager.default.removeItem(at: LocalSharePaths.plist(project, role)) }
-        for file in [LocalSharePaths.childPID(project), LocalSharePaths.urlFile(project), LocalSharePaths.serverConfig(project), LocalSharePaths.log(project, "server"), LocalSharePaths.log(project, "tunnel")] { try? FileManager.default.removeItem(at: file) }
-        projects.removeAll{$0.id == project.id}; runtime.removeValue(forKey: project.id); wifiReachable.removeValue(forKey: project.id); tunnelManaged.removeValue(forKey: project.id); externalPortCache.removeValue(forKey: project.id); stopRequested.remove(project.id); save()
+        for file in LocalSharePaths.projectFiles(project) { try? FileManager.default.removeItem(at: file) }
+        projects.removeAll { $0.id == project.id }
+        runtime.removeValue(forKey: project.id)
+        wifiReachable.removeValue(forKey: project.id)
+        tunnelManaged.removeValue(forKey: project.id)
+        externalPortCache.removeValue(forKey: project.id)
+        publicCheckDates.removeValue(forKey: project.id)
+        manuallyStoppedTunnels.remove(project.id)
+        approvedPorts = Set(approvedPorts.filter { !$0.hasPrefix("\(project.id):") })
+        stopRequested.remove(project.id)
+        save()
     }
     func toggleFavorite(_ project: Project) { guard var p = projects.first(where: {$0.id == project.id}) else { return }; p.favorite.toggle(); edit(p) }
     func setAutostart(_ project: Project, _ value: Bool) {
@@ -303,6 +348,7 @@ struct LaunchService {
     /// the job is kickstarted so the change takes effect immediately.
     func syncAgents(_ p: Project) {
         guard let stored = projects.first(where: { $0.id == p.id }) else { return }
+        processProbeGeneration += 1
         syncAgent(stored, role: "server", program: [LocalSharePaths.helper, stored.path, stored.command, LocalSharePaths.childPID(stored).path])
         syncAgent(stored, role: "tunnel", program: [LocalSharePaths.cloudflared, "tunnel", "--url", "http://localhost:\(stored.port)", "--http-host-header", "localhost", "--protocol", "http2", "--no-autoupdate"])
     }
@@ -324,20 +370,69 @@ struct LaunchService {
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
         return plist["ProgramArguments"] as? [String]
     }
+    private func refreshInput(for project: Project, now: Date) -> ProjectRefreshInput {
+        let cached = externalPortCache[project.id]
+        let cacheIsFresh = cached.map { now.timeIntervalSince($0.scannedAt) < 8 } ?? false
+        return ProjectRefreshInput(
+            generation: processProbeGeneration,
+            projectID: project.id,
+            projectPath: project.path,
+            projectCommand: project.command,
+            preferredPort: project.port,
+            serverLabel: LocalSharePaths.label(project, "server"),
+            tunnelLabel: LocalSharePaths.label(project, "tunnel"),
+            childPIDPath: LocalSharePaths.childPID(project).path,
+            cachedExternalPort: cacheIsFresh ? cached?.port : nil,
+            externalCacheIsFresh: cacheIsFresh
+        )
+    }
+
+    private func updateExternalPortCache(from observation: ProjectRefreshObservation) {
+        guard observation.generation == processProbeGeneration,
+              observation.didScanExternalPort,
+              let current = projects.first(where: { $0.id == observation.projectID }),
+              current.path == observation.projectPath,
+              current.command == observation.projectCommand,
+              current.port == observation.preferredPort else { return }
+        externalPortCache[current.id] = (observation.externalPort, Date())
+    }
+
+    private func processObservation(for project: Project) async -> ProjectRefreshObservation {
+        let input = refreshInput(for: project, now: Date())
+        let observation = await Task.detached(priority: .utility) {
+            ProjectProcessInspector.observe(input)
+        }.value
+        updateExternalPortCache(from: observation)
+        return observation
+    }
+
     func refresh() async {
-        for p in projects {
-            let missing = !FileManager.default.fileExists(atPath: p.path)
-            let serverLabel = LocalSharePaths.label(p, "server"), tunnelLabel = LocalSharePaths.label(p, "tunnel")
-            let serverPID = LaunchService.pid(serverLabel)
-            let tunnelLoaded = LaunchService.loaded(tunnelLabel).0
-            let tunnelPID = tunnelLoaded ? LaunchService.pid(tunnelLabel) : nil
-            tunnelManaged[p.id] = tunnelLoaded
-            if missing { runtime[p.id] = ProjectRuntime(status: .error("Папка проекта не найдена")); continue }
-            let port = serverPID.flatMap { listeningPort(for: $0, project: p) } ?? (externalProjectPort(p))
-            if let port {
-                wifiReachable[p.id] = isListeningOnWiFi(port)
+        guard !refreshInProgress else { return }
+        refreshInProgress = true
+        defer { refreshInProgress = false }
+
+        let generation = processProbeGeneration
+        let now = Date()
+        let inputs = projects.map { refreshInput(for: $0, now: now) }
+        let observations = await ProjectProcessInspector.observeAll(inputs)
+        guard generation == processProbeGeneration else { return }
+
+        for observation in observations {
+            guard let p = projects.first(where: { $0.id == observation.projectID }),
+                  p.path == observation.projectPath,
+                  p.command == observation.projectCommand,
+                  p.port == observation.preferredPort else { continue }
+            updateExternalPortCache(from: observation)
+            tunnelManaged[p.id] = observation.tunnelLoaded
+            if observation.projectMissing {
+                runtime[p.id] = ProjectRuntime(status: .error("Папка проекта не найдена"))
+                continue
+            }
+
+            if let port = observation.listeningPort {
+                wifiReachable[p.id] = observation.wifiReachable ?? false
                 let url = readTunnelURL(p)
-                if tunnelPID != nil, let url {
+                if observation.tunnelPID != nil, let url {
                     let old = runtime[p.id]
                     let isSameURL: Bool = { if case .online(_, let previous) = old?.status { return previous == url }; return false }()
                     let checked = isSameURL ? (old?.healthChecked ?? false) : false
@@ -346,61 +441,26 @@ struct LaunchService {
                         publicCheckDates[p.id] = Date()
                         Task { await verifyPublic(url, project: p, port: port) }
                     }
-                } else if tunnelPID != nil {
+                } else if observation.tunnelPID != nil {
                     let log = lastLog(p, "tunnel").lowercased()
                     if let message = tunnelFailureMessage(log) {
                         runtime[p.id] = ProjectRuntime(status: .localOnly(port), message: message)
                     } else { runtime[p.id] = ProjectRuntime(status: .tunnelStarting(port)) }
-                } else if tunnelLoaded, !manuallyStoppedTunnels.contains(p.id), let message = tunnelFailureMessage(lastLog(p, "tunnel").lowercased()) {
+                } else if observation.tunnelLoaded, !manuallyStoppedTunnels.contains(p.id), let message = tunnelFailureMessage(lastLog(p, "tunnel").lowercased()) {
                     runtime[p.id] = ProjectRuntime(status: .localOnly(port), message: message)
+                } else {
+                    runtime[p.id] = ProjectRuntime(status: .localOnly(port))
                 }
-                else { runtime[p.id] = ProjectRuntime(status: .localOnly(port)) }
-            } else if serverPID != nil || busy.contains(p.id) { runtime[p.id] = ProjectRuntime(status: .starting) }
-            else if tunnelPID != nil { runtime[p.id] = ProjectRuntime(status: .error("Туннель запущен, локальный сервер не отвечает")) }
-            else { runtime[p.id] = ProjectRuntime(status: .stopped); wifiReachable.removeValue(forKey: p.id) }
+            } else if observation.serverPID != nil || busy.contains(p.id) {
+                runtime[p.id] = ProjectRuntime(status: .starting)
+            } else if observation.tunnelPID != nil {
+                runtime[p.id] = ProjectRuntime(status: .error("Туннель запущен, локальный сервер не отвечает"))
+            } else {
+                runtime[p.id] = ProjectRuntime(status: .stopped)
+                wifiReachable.removeValue(forKey: p.id)
+            }
         }
         updateAwake()
-    }
-    private func processTree(root: Int) -> [Int] {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/ps"); p.arguments = ["-axo", "pid=,ppid="]
-        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = Pipe()
-        guard (try? p.run()) != nil else { return [root] }; let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-        var parents: [Int: [Int]] = [:]
-        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-            let bits = line.split(whereSeparator: \.isWhitespace); if bits.count == 2, let pid = Int(bits[0]), let ppid = Int(bits[1]) { parents[ppid, default: []].append(pid) }
-        }
-        var result = [root], i = 0
-        while i < result.count { result += parents[result[i], default: []]; i += 1 }
-        return result
-    }
-    private func listeningPort(for helperPID: Int, project: Project) -> Int? {
-        let child = (try? String(contentsOf: LocalSharePaths.childPID(project), encoding: .utf8)).flatMap(Int.init)
-        guard let child else { return nil }
-        return listeningPorts(pids: processTree(root: child)).first
-    }
-    private func listeningPorts(pids: [Int]) -> [Int] {
-        guard !pids.isEmpty else { return [] }
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof"); p.arguments = ["-nP", "-a", "-p", pids.map(String.init).joined(separator: ","), "-iTCP", "-sTCP:LISTEN"]
-        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = Pipe(); guard (try? p.run()) != nil else { return [] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-        let text = String(decoding: data, as: UTF8.self)
-        return text.split(separator: "\n").dropFirst().compactMap { row in
-            let m = row.range(of: #":(\d+) \(LISTEN\)$"#, options: .regularExpression)
-            return m.flatMap { row[$0].split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }.last }
-        }
-    }
-    private func isListeningOnWiFi(_ port: Int) -> Bool {
-        guard let wifiAddress = LocalNetworkAccess.ipv4Address() else { return false }
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof"); p.arguments = ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN"]
-        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = Pipe()
-        guard (try? p.run()) != nil else { return false }
-        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); p.waitUntilExit()
-        return output.split(separator: "\n").contains { line in
-            guard let range = line.range(of: #"\bTCP\s+(\S+):\d+\s+\(LISTEN\)"#, options: .regularExpression),
-                  let hostRange = line[range].range(of: #"(?<=TCP\s)(\S+)(?=:\d+\s+\(LISTEN\))"#, options: .regularExpression) else { return false }
-            let host = String(line[hostRange])
-            return host == "*" || host == "0.0.0.0" || host == wifiAddress
-        }
     }
     func wifiURL(_ port: Int) -> String? { LocalNetworkAccess.ipv4Address().map { "http://\($0):\(port)" } }
     func copyWiFiLink(_ port: Int) {
@@ -411,31 +471,6 @@ struct LaunchService {
         guard URL(string: value)?.scheme == "http" else { notice = "Ссылка Wi-Fi некорректна"; return }
         copyToClipboard(value, success: "Ссылка Wi-Fi скопирована")
     }
-    private func externalProjectPort(_ project: Project) -> Int? {
-        // Cached: refresh() polls every 2s and a full 41-port lsof scan per
-        // project per tick starves the UI thread.
-        if let cached = externalPortCache[project.id], Date().timeIntervalSince(cached.scannedAt) < 8 { return cached.port }
-        let result = scanExternalPort(project)
-        externalPortCache[project.id] = (result, Date())
-        return result
-    }
-    private func scanExternalPort(_ project: Project) -> Int? {
-        let lower = max(1, project.port - 20)
-        let upper = min(project.port + 20, 65535)
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        // One ranged query instead of one lsof per port.
-        p.arguments = ["-nP", "-iTCP:\(lower)-\(upper)", "-sTCP:LISTEN", "-t"]
-        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = Pipe()
-        guard (try? p.run()) != nil else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-        for id in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap({ Int($0) }) {
-            let c = Process(); c.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof"); c.arguments = ["-a", "-p", String(id), "-d", "cwd", "-Fn"]
-            let q = Pipe(); c.standardOutput = q; c.standardError = Pipe(); guard (try? c.run()) != nil else { continue }
-            let cwd = String(decoding: q.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); c.waitUntilExit()
-            if cwd.contains("n" + project.path) { return listeningPorts(pids: [id]).first }
-        }
-        return nil
-    }
     func start(_ project: Project, share: Bool) {
         guard !busy.contains(project.id) else { return }
         guard FileManager.default.fileExists(atPath: project.path) else { error = "Папка проекта не найдена. Откройте ••• → Locate Folder."; return }
@@ -445,15 +480,18 @@ struct LaunchService {
             NSApp.activate(ignoringOtherApps: true); NSApp.windows.first?.makeKeyAndOrderFront(nil)
             return
         }
+        processProbeGeneration += 1
         busy.insert(project.id)
         stopRequested.remove(project.id)
         Task {
             do {
                 var p = project; p.recentAt = Date(); edit(p)
                 var port = await currentPort(project: p)
+                if aborted(p) { busy.remove(project.id); await refresh(); return }
                 if port == nil {
                     let serverLabel = LocalSharePaths.label(p, "server")
-                    var inUse = listeningPortsInUse()
+                    var inUse = await listeningPortsInUse()
+                    if aborted(p) { busy.remove(project.id); await refresh(); return }
                     guard let firstPort = availablePort(startingAt: p.port, inUse: inUse) else {
                         throw NSError(domain: "LocalShare", code: 1, userInfo: [NSLocalizedDescriptionKey: "Не нашёл свободный порт рядом с \(p.port). Укажите порт в настройках проекта."])
                     }
@@ -476,6 +514,7 @@ struct LaunchService {
                             try await Task.sleep(for: .milliseconds(500))
                             if aborted(p) { busy.remove(project.id); await refresh(); return }
                             port = await currentPort(project: p)
+                            if aborted(p) { busy.remove(project.id); await refresh(); return }
                             if port != nil { break }
                             if let failedPort = occupiedPortInServerLog(p) { conflictPort = failedPort; break }
                             if LaunchService.pid(serverLabel) == nil { break }
@@ -486,7 +525,8 @@ struct LaunchService {
                         guard retryCount <= 5 else {
                             throw NSError(domain: "LocalShare", code: Int(EADDRINUSE), userInfo: [NSLocalizedDescriptionKey: "Не удалось подобрать рабочий порт после пяти попыток. Проверьте команду запуска проекта."])
                         }
-                        inUse = listeningPortsInUse()
+                        inUse = await listeningPortsInUse()
+                        if aborted(p) { busy.remove(project.id); await refresh(); return }
                         let nextPort = max(p.port + 1, failedPort + 1)
                         guard let replacementPort = availablePort(startingAt: nextPort, inUse: inUse) else {
                             throw NSError(domain: "LocalShare", code: Int(EADDRINUSE), userInfo: [NSLocalizedDescriptionKey: "Порт \(failedPort) занят, и рядом нет свободного порта. Измените диапазон портов проекта в настройках."])
@@ -499,14 +539,21 @@ struct LaunchService {
                     }
                 }
                 guard let localPort = port else {
+                    let serverLabel = LocalSharePaths.label(p, "server")
                     if let occupiedPort = occupiedPortInServerLog(p) {
-                        LaunchService.stop(label: LocalSharePaths.label(p, "server"))
+                        LaunchService.stop(label: serverLabel)
                         throw NSError(domain: "LocalShare", code: Int(EADDRINUSE), userInfo: [NSLocalizedDescriptionKey: "Порт \(occupiedPort) занят. Менеджер остановил повторные запуски, чтобы не оставлять фоновый процесс в цикле."])
                     }
-                    throw NSError(domain: "LocalShare", code: 1, userInfo: [NSLocalizedDescriptionKey: lastLog(p, "server").isEmpty ? "Сервер не запустился. Проверьте команду проекта в настройках." : "Сервер не запустился: " + String(lastLog(p, "server").suffix(220))])
+                    // KeepAlive would otherwise relaunch a command that failed
+                    // to start indefinitely, potentially growing its log forever.
+                    LaunchService.stop(label: serverLabel)
+                    let excerpt = String(LogParser.redact(lastLog(p, "server")).suffix(220))
+                    throw NSError(domain: "LocalShare", code: 1, userInfo: [NSLocalizedDescriptionKey: excerpt.isEmpty ? "Сервер не запустился. Проверьте команду проекта в настройках." : "Сервер не запустился: " + excerpt])
                 }
                 if p.port != localPort { p.port = localPort; edit(p) }
-                guard await localHTTPResponds(localPort) else { throw NSError(domain: "LocalShare", code: 11, userInfo: [NSLocalizedDescriptionKey: "Локальный сервер открыл порт, но пока не отвечает на HTTP-запросы."]) }
+                let localHTTPReady = await localHTTPResponds(localPort)
+                if aborted(p) { busy.remove(project.id); await refresh(); return }
+                guard localHTTPReady else { throw NSError(domain: "LocalShare", code: 11, userInfo: [NSLocalizedDescriptionKey: "Локальный сервер открыл порт, но пока не отвечает на HTTP-запросы."]) }
                 if share {
                     if Self.sensitivePorts.contains(localPort), !approvedPorts.contains("\(p.id):\(localPort)") {
                         pendingSensitivePort = (p, localPort); showSensitivePortWarning = true; busy.remove(project.id); return
@@ -522,26 +569,38 @@ struct LaunchService {
                     }
                     guard let url = found else {
                         LaunchService.stop(label: LocalSharePaths.label(p, "tunnel"))
-                        throw NSError(domain: "LocalShare", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cloudflare не выдал ссылку. Автоповтор остановлен, чтобы не увеличивать ограничение запросов. Игра по Wi-Fi продолжает работать.\n" + String(lastLog(p, "tunnel").suffix(250))])
+                        let excerpt = String(LogParser.redact(lastLog(p, "tunnel")).suffix(250))
+                        throw NSError(domain: "LocalShare", code: 3, userInfo: [NSLocalizedDescriptionKey: "Cloudflare не выдал ссылку. Автоповтор остановлен, чтобы не увеличивать ограничение запросов. Локальный проект продолжает работать.\n" + excerpt])
                     }
                     copyToClipboard(url, success: "Публичная ссылка скопирована")
                     try? await Task.sleep(for: .milliseconds(350))
+                    if aborted(p) { busy.remove(project.id); await refresh(); return }
                     selectedQR = p
                 }
                 await refresh()
-            } catch { self.error = error.localizedDescription }
+            } catch { self.error = LogParser.redact(error.localizedDescription) }
             busy.remove(project.id); await refresh()
         }
     }
     private func aborted(_ p: Project) -> Bool {
-        // A user-initiated stop() during start must win over KeepAlive retries.
+        // A stop, removal, relocation, or configuration change while an off-main
+        // probe is running must win over the stale result and KeepAlive retries.
+        guard let current = projects.first(where: { $0.id == p.id }),
+              current.path == p.path,
+              current.command == p.command,
+              current.framework == p.framework,
+              current.packageManager == p.packageManager,
+              current.port == p.port else {
+            stopRequested.remove(p.id)
+            return true
+        }
         guard stopRequested.contains(p.id) else { return false }
         stopRequested.remove(p.id)
         return true
     }
     private func currentPort(project: Project) async -> Int? {
-        if let pid = LaunchService.pid(LocalSharePaths.label(project, "server")), let port = listeningPort(for: pid, project: project) { return port }
-        return externalProjectPort(project)
+        let observation = await processObservation(for: project)
+        return observation.listeningPort
     }
     private func occupiedPortInServerLog(_ project: Project) -> Int? {
         let log = lastLog(project, "server")
@@ -549,18 +608,10 @@ struct LaunchService {
         // the configured port — that is the one we asked the server to bind.
         return LogParser.occupiedPort(in: log) ?? (LogParser.hasAddressConflict(log) ? project.port : nil)
     }
-    private func listeningPortsInUse() -> Set<Int> {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        process.arguments = ["-nP", "-iTCP", "-sTCP:LISTEN"]
-        let pipe = Pipe(); process.standardOutput = pipe; process.standardError = Pipe()
-        guard (try? process.run()) != nil else { return [] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile(); process.waitUntilExit()
-        let output = String(decoding: data, as: UTF8.self)
-        return Set(output.split(separator: "\n").compactMap { row in
-            guard let range = row.range(of: #":(\d+) \(LISTEN\)$"#, options: .regularExpression) else { return nil }
-            return Int(row[range].split(whereSeparator: { !$0.isNumber }).last ?? "")
-        })
+    private func listeningPortsInUse() async -> Set<Int> {
+        await Task.detached(priority: .utility) {
+            ProjectProcessInspector.listeningPortsInUse()
+        }.value
     }
     private func availablePort(startingAt preferred: Int, inUse: Set<Int>) -> Int? {
         ProjectPortAllocator.firstAvailable(preferred: preferred, inUse: inUse)
@@ -635,6 +686,7 @@ struct LaunchService {
         try LaunchService.bootstrap(label: label)
     }
     func stop(_ p: Project) {
+        processProbeGeneration += 1
         stopRequested.insert(p.id)
         externalPortCache.removeValue(forKey: p.id)
         LaunchService.stop(label: LocalSharePaths.label(p, "tunnel"))
@@ -647,6 +699,7 @@ struct LaunchService {
     }
     func tunnelIsManaged(_ p: Project) -> Bool { LaunchService.loaded(LocalSharePaths.label(p, "tunnel")).0 }
     func stopTunnel(_ p: Project) {
+        processProbeGeneration += 1
         LaunchService.stop(label: LocalSharePaths.label(p, "tunnel"))
         manuallyStoppedTunnels.insert(p.id)
         try? FileManager.default.removeItem(at: LocalSharePaths.urlFile(p))
@@ -673,7 +726,14 @@ struct LaunchService {
         let recent = text.split(separator: "\n", omittingEmptySubsequences: false).suffix(500).joined(separator: "\n")
         return LogParser.redact(recent)
     }
-    func clearLogs(_ p: Project) { for role in ["server", "tunnel"] { try? "".write(to: LocalSharePaths.log(p, role), atomically: true, encoding: .utf8) } }
+    func clearLogs(_ p: Project) {
+        var cleared = true
+        for role in ["server", "tunnel"] {
+            if !truncateFileInPlace(LocalSharePaths.log(p, role)) { cleared = false }
+        }
+        if cleared { notice = "Логи очищены" }
+        else { error = "Не удалось очистить логи" }
+    }
     private func lastLog(_ p: Project, _ role: String) -> String { readTail(of: LocalSharePaths.log(p, role)) }
     private func tunnelFailureMessage(_ log: String) -> String? { LogParser.tunnelFailureMessage(log) }
     private func readTunnelURL(_ p: Project) -> String? {
@@ -747,21 +807,41 @@ struct LaunchService {
         let share = pendingDependencyShare
         pendingDependencies = nil; pendingDependencyShare = false; showDependenciesPrompt = false
         busy.insert(project.id)
+        stopRequested.remove(project.id)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let logPath = LocalSharePaths.log(project, "server").path
         Task {
-            let command = project.packageManager == "npm" ? "npm install" : "\(project.packageManager) install"
-            let process = Process(); process.executableURL = URL(fileURLWithPath: "/bin/zsh"); process.arguments = ["-lc", command]; process.currentDirectoryURL = URL(fileURLWithPath: project.path)
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
-            process.environment = ["HOME": home, "PATH": "\(home)/.local/bin:\(home)/.local/share/pnpm:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
-            try? FileManager.default.createDirectory(at: LocalSharePaths.logs, withIntermediateDirectories: true)
-            let log = LocalSharePaths.log(project, "server")
-            FileManager.default.createFile(atPath: log.path, contents: nil)
-            if let handle = try? FileHandle(forWritingTo: log) { process.standardOutput = handle; process.standardError = handle }
-            do {
-                try process.run(); process.waitUntilExit()
-                busy.remove(project.id)
-                if process.terminationStatus == 0 { start(project, share: share) }
-                else { error = "Не удалось установить зависимости. Проверьте интернет и логи проекта." }
-            } catch { busy.remove(project.id); self.error = "Не удалось запустить установку зависимостей: \(error.localizedDescription)" }
+            let result = await DependencyInstaller.install(
+                packageManager: project.packageManager,
+                projectPath: project.path,
+                logPath: logPath,
+                home: home
+            )
+            busy.remove(project.id)
+            if stopRequested.remove(project.id) != nil {
+                await refresh()
+                return
+            }
+
+            if let errorMessage = result.errorMessage {
+                error = "Не удалось запустить установку зависимостей: \(LogParser.redact(errorMessage))"
+            } else if result.exitCode == 0 {
+                // The user can remove or relocate a project while installation
+                // runs. Never resurrect a removed project or start in a folder
+                // other than the one where the dependencies were installed.
+                guard let current = projects.first(where: { $0.id == project.id }) else {
+                    await refresh()
+                    return
+                }
+                guard current.path == project.path else {
+                    error = "Путь проекта изменился во время установки. Запустите установку повторно для новой папки."
+                    await refresh()
+                    return
+                }
+                start(current, share: share)
+            } else {
+                error = "Не удалось установить зависимости. Проверьте интернет и логи проекта."
+            }
             await refresh()
         }
     }

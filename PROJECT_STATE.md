@@ -34,6 +34,24 @@
 - Autostart is enabled for both server and tunnel in project settings and LaunchAgents.
 - ADR (DECISIONS.md): do not modify perepoloh-vo-dvore sources or its running server/tunnel.
 
+## Static audit and hardening (2026-10-19)
+- Dependency installation now uses an explicit package-manager allowlist and fixed positional shell arguments, runs off the main actor, and will not restart a removed or relocated project after completion.
+- Log redaction now catches quoted JSON credential keys; server/tunnel failure excerpts and surfaced process errors are redacted before reaching the UI.
+- Failed server startup now unloads its KeepAlive LaunchAgent to avoid an unattended restart loop.
+- External-process detection now checks path-component boundaries and chooses a listener only from the intended port window, preventing a sibling-folder false match or an unrelated debug port from being shared.
+- Per-project LaunchAgent/state filenames encode unsafe IDs while preserving path-safe existing IDs; invalid configured ports are constrained to `1...65535`; edit invalidates stale endpoint/health caches.
+- The log tail helpers now count UTF-8 bytes and handle nonpositive limits; log clearing truncates in place so active LaunchAgent descriptors remain attached. Port allocation avoids integer overflow for very large search windows; removal clears per-project runtime approval/cache state and URL history.
+- Stop requests are checked after the local HTTP wait and dependency installation, so those async operations cannot subsequently start a tunnel/server after Stop.
+- Added regression tests for redaction, byte-based tails, package-manager arguments, path matching, safe path components, port validation, overflow, listener selection, and external-port cache resolution.
+- Periodic `launchctl`/`lsof`/`ps` inspection now runs off the main actor with at most four concurrent probes; stale results are discarded when project path, command, or port changes. The Settings version lookup and free-port preflight also run off-main. The full-log UI action now warns that source files are unredacted.
+
+## Verification limits (2026-10-19)
+- This audit ran in Linux x86_64. Swift/SwiftPM and macOS frameworks are not installed, so XCTest, Swift builds, LaunchAgent behavior, UI responsiveness, and public/LAN sharing were not verified in this pass.
+- `cc -std=c11 -Wall -Wextra -Wpedantic -fsyntax-only Sources/LocalShareAgent/main.c` passed after declaring POSIX.1-2008.
+- No app, project server, Cloudflare tunnel, or real LaunchAgent was started or modified. The external game and its running services were not touched.
+
 ## Next priorities
-- Current sharing workflow verified on this Mac. Verify access from another device/network when available. Quick Tunnels are temporary and not guaranteed persistent; At login is enabled for this project.
-- Update AGENTS/ARCHITECTURE docs to mention the test target and `Insights.swift` module boundary.
+- On macOS, run `swift test`, debug/release builds, and an isolated LaunchAgent lifecycle test before packaging. Verify access from a second device/network when available; Quick Tunnels are temporary and not guaranteed persistent.
+- On macOS, verify the off-main process probes and settings version lookup; move the remaining synchronous LaunchAgent operations used by start/stop/quit and keep-awake transitions behind injectable async boundaries.
+- Add bounded log retention only after validating active LaunchAgent file-descriptor behavior. The full-log UI warns that raw files are unredacted; a redacted full-log export could be added later.
+- Make Stop terminate an in-progress dependency-install subprocess, not only prevent a later server start.

@@ -397,6 +397,7 @@ struct ProjectEditor: View {
     let onSave: (Project) -> Void
     let onCancel: () -> Void
     var isEditing = false
+    @State private var validationError: String? = nil
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             Text(title).font(.title2.weight(.semibold))
@@ -406,10 +407,30 @@ struct ProjectEditor: View {
                 LabeledContent("Framework", value: project.framework)
                 LabeledContent("Package manager", value: project.packageManager)
                 TextField("Start command", text: $project.command, axis: .vertical).lineLimit(1...3)
-                HStack { Text("Typical port"); Spacer(); TextField("Port", value: $project.port, format: .number).frame(width: 90).multilineTextAlignment(.trailing) }
+                HStack {
+                    Text("Typical port")
+                    Spacer()
+                    TextField("Port", value: $project.port, format: .number)
+                        .frame(width: 90)
+                        .multilineTextAlignment(.trailing)
+                        .onChange(of: project.port) { _, value in
+                            if ProjectPortAllocator.isValid(value) { validationError = nil }
+                        }
+                }
                 LabeledContent("Folder", value: project.path).lineLimit(1)
             }
-            HStack { Spacer(); Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction); Button(isEditing ? "Save" : "Add Project") { onSave(project) }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent) }
+            if let validationError { Text(validationError).font(.caption).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+                Button(isEditing ? "Save" : "Add Project") {
+                    guard ProjectPortAllocator.isValid(project.port) else {
+                        validationError = "Port must be between 1 and 65535."
+                        return
+                    }
+                    onSave(project)
+                }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+            }
         }
         .padding(24).frame(width: 500)
     }
@@ -458,6 +479,9 @@ struct ProjectLogsView: View {
                     .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(10)
             }.background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+            Text("Full logs are opened as-is and may contain secrets; only this preview and Copy text are redacted.")
+                .font(.caption)
+                .foregroundStyle(.orange)
             HStack {
                 Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(store.logText(project, selected), forType: .string); store.notice = "Логи скопированы" }
                 Button("Clear") { store.clearLogs(project) }
@@ -471,7 +495,7 @@ struct ProjectLogsView: View {
 struct SettingsView: View {
     @Bindable var store: ProjectStore
     @Environment(\.dismiss) private var dismiss
-    private var cloudflaredVersion: String { let p = Process(); p.executableURL = URL(fileURLWithPath: LocalSharePaths.cloudflared); p.arguments = ["--version"]; let q = Pipe(); p.standardOutput = q; p.standardError = q; guard (try? p.run()) != nil else { return "Not found" }; let d = q.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit(); return String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+    @State private var cloudflaredVersion = "Checking…"
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack { Text("Settings").font(.title2.weight(.semibold)); Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
@@ -480,7 +504,15 @@ struct SettingsView: View {
             Text("Projects and settings: \(LocalSharePaths.support.path)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             Text("Logs: \(LocalSharePaths.logs.path)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             Spacer()
-        }.padding(24).frame(width: 500, height: 240)
+        }
+        .padding(24)
+        .frame(width: 500, height: 240)
+        .task {
+            let executable = LocalSharePaths.cloudflared
+            cloudflaredVersion = await Task.detached(priority: .utility) {
+                CloudflaredVersionReader.version(at: executable)
+            }.value
+        }
     }
 }
 

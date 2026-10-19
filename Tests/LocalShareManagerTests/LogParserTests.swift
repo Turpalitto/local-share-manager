@@ -32,6 +32,11 @@ final class LogParserTests: XCTestCase {
         XCTAssertNil(LogParser.occupiedPort(in: log))
     }
 
+    func testOccupiedPortRejectsValuesOutsideTCPRange() {
+        XCTAssertNil(LogParser.occupiedPort(in: "listen EADDRINUSE: address already in use 0.0.0.0:0"))
+        XCTAssertNil(LogParser.occupiedPort(in: "listen EADDRINUSE: address already in use 0.0.0.0:99999"))
+    }
+
     // MARK: hasAddressConflict
 
     func testConflictDetectedWithoutPort() {
@@ -100,6 +105,14 @@ final class LogParserTests: XCTestCase {
         XCTAssertTrue(out.contains("Authorization"), out)
     }
 
+    func testRedactsQuotedJSONCredentialKeysAndRestOfLine() {
+        let log = #"{"token":"json-secret-value","status":"healthy"}"#
+        let out = LogParser.redact(log)
+        XCTAssertFalse(out.contains("json-secret-value"), out)
+        XCTAssertFalse(out.contains("healthy"), out)
+        XCTAssertTrue(out.contains("[REDACTED]"), out)
+    }
+
     func testRedactsStandaloneSkKeys() {
         let out = LogParser.redact("connecting with sk-abcdef1234567890abcdef")
         XCTAssertFalse(out.contains("sk-abcdef1234567890abcdef"))
@@ -125,5 +138,35 @@ final class LogParserTests: XCTestCase {
         let text = String(repeating: "a", count: 500) + "END"
         let tail = LogParser.tail(of: text, maxBytes: 10)
         XCTAssertEqual(tail, "aaaaaaaEND")
+    }
+
+    func testTailLimitCountsUTF8BytesRatherThanCharacters() {
+        let text = String(repeating: "я", count: 10)
+        XCTAssertEqual(LogParser.tail(of: text, maxBytes: 4), "яя")
+    }
+
+    func testTailRejectsNonpositiveByteLimit() {
+        XCTAssertEqual(LogParser.tail(of: "content", maxBytes: 0), "")
+        XCTAssertEqual(LogParser.tail(of: "content", maxBytes: -1), "")
+    }
+
+    func testReadTailRejectsNonpositiveByteLimit() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("lsm-log-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("content".utf8).write(to: file)
+        XCTAssertEqual(readTail(of: file, maxBytes: 0), "")
+        XCTAssertEqual(readTail(of: file, maxBytes: -1), "")
+    }
+
+    func testTruncateLogPreservesExistingFileDescriptor() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("lsm-log-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("old log".utf8).write(to: file)
+        let openReader = try FileHandle(forReadingFrom: file)
+        defer { try? openReader.close() }
+
+        XCTAssertTrue(truncateFileInPlace(file))
+        XCTAssertEqual(try openReader.seekToEnd(), 0)
+        XCTAssertEqual(readTail(of: file), "")
     }
 }

@@ -45,6 +45,17 @@ final class ProjectStorageTests: XCTestCase {
         XCTAssertFalse(decoded[0].id.isEmpty)
     }
 
+    func testDecodedPortsAreKeptWithinValidTCPRange() {
+        let json = """
+        [
+          {"id":"low","name":"low","path":"/low","framework":"Vite","packageManager":"npm","command":"c","port":0},
+          {"id":"high","name":"high","path":"/high","framework":"Vite","packageManager":"npm","command":"c","port":70000}
+        ]
+        """
+        let decoded = ProjectStorage.decodeProjects(from: Data(json.utf8))
+        XCTAssertEqual(decoded.map(\.port), [1, 65535])
+    }
+
     func testMissingRequiredFieldDropsEntry() throws {
         let json = """
         [{"id":"x","name":"n","path":"/p","framework":"Vite","packageManager":"npm","command":"c"}]

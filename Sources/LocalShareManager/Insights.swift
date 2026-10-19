@@ -16,7 +16,8 @@ enum LogParser {
         ]
         for pattern in patterns {
             guard let range = log.range(of: pattern, options: [.regularExpression, .caseInsensitive]) else { continue }
-            if let port = log[range].split(whereSeparator: { !$0.isNumber }).compactMap({ Int($0) }).last { return port }
+            if let port = log[range].split(whereSeparator: { !$0.isNumber }).compactMap({ Int($0) }).last,
+               (1...65535).contains(port) { return port }
         }
         return nil
     }
@@ -52,7 +53,9 @@ enum LogParser {
     /// `Bearer` has been replaced.
     static func redact(_ text: String) -> String {
         let rules: [(pattern: String, template: String)] = [
-            (#"(?i)(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*[^\n]*"#, "$1=[REDACTED]"),
+            // Match quoted JSON keys too. Consume the remainder of the line so
+            // structured records cannot leak later fields after redaction.
+            (#"(?i)(api[_-]?key|token|secret|password|authorization)["']?\s*[:=]\s*[^\r\n]*"#, "$1=[REDACTED]"),
             (#"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+=*"#, "$1[REDACTED]"),
             (#"(sk-[A-Za-z0-9_-]{12,})"#, "[REDACTED]")
         ]
@@ -65,8 +68,33 @@ enum LogParser {
     /// Keeps only the newest `maxBytes` of UTF-8 text (leading partial
     /// sequences are replaced with U+FFFD by `String(decoding:)`).
     static func tail(of text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
         guard text.utf8.count > maxBytes else { return text }
-        return String(text.suffix(maxBytes))
+        return String(decoding: text.utf8.suffix(maxBytes), as: UTF8.self)
+    }
+}
+
+enum ProjectPathMatcher {
+    /// Matches a working directory only when it is the project directory or a
+    /// true descendant. A raw string-prefix test would confuse `/app` with `/app-old`.
+    static func isSameOrDescendant(_ candidatePath: String, of projectPath: String) -> Bool {
+        guard candidatePath.hasPrefix("/"), projectPath.hasPrefix("/") else { return false }
+        let standardizedProject = URL(fileURLWithPath: projectPath).standardizedFileURL.path
+        let project = standardizedProject.count > 1 && standardizedProject.hasSuffix("/")
+            ? String(standardizedProject.dropLast())
+            : standardizedProject
+        let candidate = URL(fileURLWithPath: candidatePath).standardizedFileURL.path
+        let prefix = project == "/" ? "/" : project + "/"
+        return candidate == project || candidate.hasPrefix(prefix)
+    }
+
+    /// `lsof -F` emits the path as an `n...` field. Parse that field rather
+    /// than searching the whole output for a project-path substring.
+    static func lsofOutput(_ output: String, belongsToProjectAt projectPath: String) -> Bool {
+        output.split(whereSeparator: \.isNewline).contains { field in
+            guard field.first == "n" else { return false }
+            return isSameOrDescendant(String(field.dropFirst()), of: projectPath)
+        }
     }
 }
 
@@ -84,9 +112,27 @@ enum ProjectStorage {
     }
 }
 
+/// Truncates an existing log without replacing its inode so LaunchAgent file
+/// descriptors continue writing to the same path after the user clears it.
+@discardableResult
+func truncateFileInPlace(_ file: URL) -> Bool {
+    if !FileManager.default.fileExists(atPath: file.path) {
+        _ = FileManager.default.createFile(atPath: file.path, contents: nil)
+    }
+    guard let handle = try? FileHandle(forWritingTo: file) else { return false }
+    defer { try? handle.close() }
+    do {
+        try handle.truncate(atOffset: 0)
+        return true
+    } catch {
+        return false
+    }
+}
+
 /// Reads at most `maxBytes` from the end of a log file without loading
 /// crash-looped logs (which grow without bound) fully into memory.
 func readTail(of file: URL, maxBytes: Int = 131_072) -> String {
+    guard maxBytes > 0 else { return "" }
     guard let handle = try? FileHandle(forReadingFrom: file) else { return "" }
     defer { try? handle.close() }
     let size = (try? handle.seekToEnd()) ?? 0
