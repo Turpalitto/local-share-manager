@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build app bundle
+        env:
+          CONFIGURATION: release
+          VERSION: ${{ github.ref_name }}
+          # For a distributable build, set the CODESIGN_IDENTITY secret to a
+          # "Developer ID Application: ..." identity and import the .p12 first.
+          CODESIGN_IDENTITY: "-"
+        run: bash scripts/build-app.sh --zip
+
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/LocalShareManager.zip
+          generate_release_notes: true

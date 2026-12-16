@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    # swift-tools-version 6.0 needs a Swift 6 toolchain: macos-15 ships Xcode 16.
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: swift --version
+
+      - name: Build (debug)
+        run: swift build
+
+      - name: Test
+        run: swift test
+
+      - name: C supervisor syntax
+        run: cc -std=c11 -Wall -Wextra -Wpedantic -fsyntax-only Sources/LocalShareAgent/main.c
+
+      - name: Build app bundle (release)
+        env:
+          CONFIGURATION: release
+        run: bash scripts/build-app.sh --zip
+
+      - name: Upload app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalShareManager-app
+          path: build/LocalShareManager.zip
+          if-no-files-found: error
